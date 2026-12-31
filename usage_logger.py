@@ -3,12 +3,14 @@
 import csv
 import os
 from pathlib import Path
+import tempfile
 from typing import Dict, List, Optional, Union
 
 
 USAGE_FIELDS = (
     "session_id",
     "turn",
+    "request_type",
     "timestamp_utc",
     "model",
     "estimated_input_tokens",
@@ -28,9 +30,13 @@ USAGE_FIELDS = (
     "session_cost_usd",
 )
 
+LEGACY_USAGE_FIELDS = tuple(
+    field for field in USAGE_FIELDS if field != "request_type"
+)
+
 
 class UsageCsvLogger:
-    """Write one usage row per successful chatbot turn."""
+    """Write one usage row per API request."""
 
     def __init__(self, path: Optional[Union[str, Path]] = None) -> None:
         self.path = Path(path or os.getenv("USAGE_CSV_PATH", "usage.csv"))
@@ -49,9 +55,45 @@ class UsageCsvLogger:
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         write_header = not self.path.exists() or self.path.stat().st_size == 0
+        if not write_header:
+            with self.path.open(newline="", encoding="utf-8") as csv_file:
+                existing_fields = csv.DictReader(csv_file).fieldnames
+            if existing_fields == list(LEGACY_USAGE_FIELDS):
+                self._upgrade_legacy_file()
+            elif existing_fields != list(USAGE_FIELDS):
+                raise ValueError(
+                    f"Usage CSV at {self.path} has an unsupported header."
+                )
         with self.path.open("a", newline="", encoding="utf-8") as csv_file:
             fieldnames: List[str] = list(USAGE_FIELDS)
             writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
             if write_header:
                 writer.writeheader()
             writer.writerow(row)
+
+    def _upgrade_legacy_file(self) -> None:
+        temporary_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                newline="",
+                encoding="utf-8",
+                dir=self.path.parent,
+                delete=False,
+            ) as temporary_file:
+                temporary_path = Path(temporary_file.name)
+                fieldnames: List[str] = list(USAGE_FIELDS)
+                writer = csv.DictWriter(temporary_file, fieldnames=fieldnames)
+                writer.writeheader()
+                with self.path.open(newline="", encoding="utf-8") as csv_file:
+                    for row in csv.DictReader(csv_file):
+                        legacy_row: Dict[str, str] = {
+                            field: str(row.get(field) or "")
+                            for field in LEGACY_USAGE_FIELDS
+                        }
+                        legacy_row["request_type"] = "chat"
+                        writer.writerow(legacy_row)
+            os.replace(temporary_path, self.path)
+        finally:
+            if temporary_path is not None and temporary_path.exists():
+                temporary_path.unlink()

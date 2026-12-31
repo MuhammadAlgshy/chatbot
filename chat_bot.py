@@ -4,7 +4,7 @@ import os
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from uuid import uuid4
 
 from dotenv import load_dotenv
@@ -51,6 +51,12 @@ class ChatBot:
     DEFAULT_MODEL = "gpt-6-luna"
     MAX_COMPLETION_TOKENS = 200
     DEFAULT_MAX_HISTORY_TURNS = 10
+    SUMMARY_INSTRUCTIONS = (
+        "Update a concise memory of the conversation. Preserve durable facts, "
+        "user preferences, decisions, ongoing tasks, and unresolved questions. "
+        "Incorporate the previous memory and the newly archived exchanges. "
+        "Do not answer the user. Return only the updated memory."
+    )
     DEFAULT_SYSTEM_MESSAGE = (
         "You are a helpful, professional assistant. "
         "Answer clearly and concisely."
@@ -73,6 +79,7 @@ class ChatBot:
                     "and add your API key."
                 )
             client = OpenAI(api_key=api_key)
+        assert client is not None
 
         self.client = client
         self.model = model or os.getenv("OPENAI_MODEL") or self.DEFAULT_MODEL
@@ -125,6 +132,7 @@ class ChatBot:
             "content": self.system_message,
         }
         self.messages: List[ChatCompletionMessageParam] = [system_message]
+        self.summary = ""
         self.last_usage = TokenUsage()
         self.last_estimated_input_tokens = 0
         self.last_cost: Optional[CostBreakdown] = None
@@ -145,14 +153,27 @@ class ChatBot:
             "role": "user",
             "content": content,
         }
+        next_turn = self.turn_number + 1
+        self._summarize_old_history(next_turn)
+
         prior_message_limit = 2 * (self.max_history_turns - 1)
         prior_messages = self.messages[1:]
         if prior_message_limit:
             prior_messages = prior_messages[-prior_message_limit:]
         else:
             prior_messages = []
+        request_system_message = self.messages[0]
+        if self.summary:
+            request_system_message = {
+                "role": "system",
+                "content": (
+                    f"{self.system_message}\n\n"
+                    "Earlier conversation summary (context only):\n"
+                    f"{self.summary}"
+                ),
+            }
         request_messages: List[ChatCompletionMessageParam] = [
-            self.messages[0],
+            request_system_message,
             *prior_messages,
             user_message,
         ]
@@ -174,31 +195,13 @@ class ChatBot:
         answer = response.choices[0].message.content
         if answer is None:
             raise RuntimeError("The model returned no text response.")
-        usage = response.usage
-        if usage is None:
-            raise RuntimeError("The API response did not include token usage.")
-
-        prompt_details = usage.prompt_tokens_details
-        cached_tokens = (
-            prompt_details.cached_tokens
-            if prompt_details and prompt_details.cached_tokens is not None
-            else 0
+        usage, cached_tokens, cache_write_tokens = self._extract_usage(
+            response
         )
-        cache_write_tokens = (
-            prompt_details.cache_write_tokens
-            if prompt_details and prompt_details.cache_write_tokens is not None
-            else 0
-        )
-        turn_cost = (
-            calculate_cost(
-                prompt_tokens=usage.prompt_tokens,
-                completion_tokens=usage.completion_tokens,
-                cached_input_tokens=cached_tokens,
-                cache_write_tokens=cache_write_tokens,
-                pricing=self.pricing,
-            )
-            if self.pricing is not None
-            else None
+        turn_cost = self._calculate_cost(
+            usage,
+            cached_tokens,
+            cache_write_tokens,
         )
 
         assistant_message: ChatCompletionAssistantMessageParam = {
@@ -212,45 +215,169 @@ class ChatBot:
                 self.messages[0],
                 *self.messages[-message_history_limit:],
             ]
-        self.last_usage = TokenUsage(
+        self.last_usage = usage
+        self.last_cost = turn_cost
+        self.turn_number = next_turn
+        self._record_usage(
+            request_type="chat",
+            turn_number=self.turn_number,
+            usage=usage,
+            estimated_input_tokens=self.last_estimated_input_tokens,
+            cached_tokens=cached_tokens,
+            cache_write_tokens=cache_write_tokens,
+            cost=turn_cost,
+        )
+
+        return answer
+
+    def _summarize_old_history(self, turn_number: int) -> None:
+        history_turns = (len(self.messages) - 1) // 2
+        if history_turns < self.max_history_turns:
+            return
+
+        turns_to_summarize = max(1, self.max_history_turns // 2)
+        message_count = 2 * turns_to_summarize
+        archived_messages = self.messages[1 : 1 + message_count]
+        conversation_text = "\n".join(
+            f"{message['role'].title()}: {message['content']}"
+            for message in archived_messages
+        )
+        prior_summary = self.summary or "(No earlier summary.)"
+        summary_request: List[ChatCompletionMessageParam] = [
+            {
+                "role": "system",
+                "content": self.SUMMARY_INSTRUCTIONS,
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Previous memory:\n{prior_summary}\n\n"
+                    f"Newly archived exchanges:\n{conversation_text}"
+                ),
+            },
+        ]
+        estimated_input_tokens = estimate_message_content_tokens(
+            summary_request,
+            model=self.model,
+            encoding_name=self.token_encoding,
+        )
+        response = self.client.chat.completions.create(
+            model=self.model,
+            messages=summary_request,
+            n=1,
+            max_completion_tokens=self.MAX_COMPLETION_TOKENS,
+            reasoning_effort="none",
+        )
+        if not response.choices:
+            raise RuntimeError("The model returned no choices for summarization.")
+        summary = response.choices[0].message.content
+        if summary is None or not summary.strip():
+            raise RuntimeError("The model returned no text summary.")
+        usage, cached_tokens, cache_write_tokens = self._extract_usage(response)
+        cost = self._calculate_cost(usage, cached_tokens, cache_write_tokens)
+
+        self.summary = summary.strip()
+        del self.messages[1 : 1 + message_count]
+        self._record_usage(
+            request_type="summarization",
+            turn_number=turn_number,
+            usage=usage,
+            estimated_input_tokens=estimated_input_tokens,
+            cached_tokens=cached_tokens,
+            cache_write_tokens=cache_write_tokens,
+            cost=cost,
+        )
+
+    @staticmethod
+    def _extract_usage(response) -> Tuple[TokenUsage, int, int]:
+        usage = response.usage
+        if usage is None:
+            raise RuntimeError("The API response did not include token usage.")
+        prompt_details = usage.prompt_tokens_details
+        cached_tokens = (
+            prompt_details.cached_tokens
+            if prompt_details and prompt_details.cached_tokens is not None
+            else 0
+        )
+        cache_write_tokens = (
+            prompt_details.cache_write_tokens
+            if prompt_details and prompt_details.cache_write_tokens is not None
+            else 0
+        )
+        token_usage = TokenUsage(
             input_tokens=usage.prompt_tokens,
             output_tokens=usage.completion_tokens,
             total_tokens=usage.total_tokens,
         )
-        self.conversation_usage.add(self.last_usage)
-        self.last_cost = turn_cost
-        if turn_cost is not None:
-            self.session_cost.add(turn_cost)
-        self.turn_number += 1
+        return token_usage, cached_tokens, cache_write_tokens
+
+    def _calculate_cost(
+        self,
+        usage: TokenUsage,
+        cached_tokens: int,
+        cache_write_tokens: int,
+    ) -> Optional[CostBreakdown]:
+        if self.pricing is None:
+            return None
+        return calculate_cost(
+            prompt_tokens=usage.input_tokens,
+            completion_tokens=usage.output_tokens,
+            cached_input_tokens=cached_tokens,
+            cache_write_tokens=cache_write_tokens,
+            pricing=self.pricing,
+        )
+
+    def _record_usage(
+        self,
+        request_type: str,
+        turn_number: int,
+        usage: TokenUsage,
+        estimated_input_tokens: int,
+        cached_tokens: int,
+        cache_write_tokens: int,
+        cost: Optional[CostBreakdown],
+    ) -> None:
+        self.conversation_usage.add(usage)
+        if cost is not None:
+            self.session_cost.add(cost)
         usage_row = self._usage_csv_row(
+            request_type=request_type,
+            turn_number=turn_number,
+            usage=usage,
+            estimated_input_tokens=estimated_input_tokens,
             cached_tokens=cached_tokens,
             cache_write_tokens=cache_write_tokens,
+            cost=cost,
         )
         try:
             self.usage_logger.append_turn(usage_row)
         except OSError as error:
             print(f"Could not write usage CSV: {error}", file=sys.stderr)
-        return answer
 
     def _usage_csv_row(
         self,
+        request_type: str,
+        turn_number: int,
+        usage: TokenUsage,
+        estimated_input_tokens: int,
         cached_tokens: int,
         cache_write_tokens: int,
+        cost: Optional[CostBreakdown],
     ) -> Dict[str, str]:
         cost_fields = (
             {
-                "input_cost_usd": format(self.last_cost.input_usd, "f"),
+                "input_cost_usd": format(cost.input_usd, "f"),
                 "cached_input_cost_usd": format(
-                    self.last_cost.cached_input_usd, "f"
+                    cost.cached_input_usd, "f"
                 ),
                 "cache_write_cost_usd": format(
-                    self.last_cost.cache_write_usd, "f"
+                    cost.cache_write_usd, "f"
                 ),
-                "output_cost_usd": format(self.last_cost.output_usd, "f"),
-                "turn_cost_usd": format(self.last_cost.total_usd, "f"),
+                "output_cost_usd": format(cost.output_usd, "f"),
+                "turn_cost_usd": format(cost.total_usd, "f"),
                 "session_cost_usd": format(self.session_cost.total_usd, "f"),
             }
-            if self.last_cost is not None
+            if cost is not None
             else {
                 "input_cost_usd": "",
                 "cached_input_cost_usd": "",
@@ -262,15 +389,16 @@ class ChatBot:
         )
         return {
             "session_id": self.session_id,
-            "turn": str(self.turn_number),
+            "turn": str(turn_number),
+            "request_type": request_type,
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "model": self.model,
-            "estimated_input_tokens": str(self.last_estimated_input_tokens),
-            "input_tokens": str(self.last_usage.input_tokens),
+            "estimated_input_tokens": str(estimated_input_tokens),
+            "input_tokens": str(usage.input_tokens),
             "cached_input_tokens": str(cached_tokens),
             "cache_write_tokens": str(cache_write_tokens),
-            "output_tokens": str(self.last_usage.output_tokens),
-            "total_tokens": str(self.last_usage.total_tokens),
+            "output_tokens": str(usage.output_tokens),
+            "total_tokens": str(usage.total_tokens),
             **cost_fields,
             "session_input_tokens": str(self.conversation_usage.input_tokens),
             "session_output_tokens": str(self.conversation_usage.output_tokens),

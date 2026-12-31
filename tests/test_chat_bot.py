@@ -15,7 +15,7 @@ from openai.types.chat import ChatCompletionMessageParam
 from chat_bot import ChatBot, ChatBotConfigurationError
 from cost_tracker import ModelPricing, calculate_cost, get_model_pricing
 from token_counter import estimate_message_content_tokens
-from usage_logger import UsageCsvLogger
+from usage_logger import LEGACY_USAGE_FIELDS, USAGE_FIELDS, UsageCsvLogger
 
 
 def make_response(
@@ -128,7 +128,6 @@ class ChatBotTests(unittest.TestCase):
         self.client.chat.completions.create.side_effect = [
             make_response("First reply"),
             make_response("Second reply"),
-            make_response("Third reply"),
         ]
         bot = ChatBot(
             client=self.client,
@@ -140,28 +139,98 @@ class ChatBotTests(unittest.TestCase):
 
         bot.respond("First")
         bot.respond("Second")
-        bot.respond("Third")
 
-        third_request_messages = (
-            self.client.chat.completions.create.call_args_list[2].kwargs[
+        second_request_messages = (
+            self.client.chat.completions.create.call_args_list[1].kwargs[
                 "messages"
             ]
         )
         self.assertEqual(
-            [message["role"] for message in third_request_messages],
+            [message["role"] for message in second_request_messages],
             ["system", "user", "assistant", "user"],
         )
-        self.assertEqual(third_request_messages[1]["content"], "Second")
-        self.assertEqual(third_request_messages[2]["content"], "Second reply")
+        self.assertEqual(second_request_messages[1]["content"], "First")
+        self.assertEqual(second_request_messages[2]["content"], "First reply")
         self.assertEqual(
             bot.last_estimated_input_tokens,
             estimate_message_content_tokens(
-                third_request_messages,
+                second_request_messages,
                 model="gpt-6-luna",
             ),
         )
-        self.assertNotIn("First", str(bot.messages))
         self.assertEqual(len(bot.messages), 5)
+
+    def test_summarizes_archived_history_and_logs_summary_usage(self):
+        self.client.chat.completions.create.side_effect = [
+            make_response("First reply"),
+            make_response("Second reply"),
+            make_response("The user greeted the assistant."),
+            make_response("Third reply"),
+        ]
+        bot = ChatBot(
+            client=self.client,
+            model="gpt-6-luna",
+            pricing=self.pricing,
+            usage_logger=self.usage_logger,
+            max_history_turns=2,
+        )
+
+        bot.respond("First")
+        bot.respond("Second")
+        self.assertEqual(bot.respond("Third"), "Third reply")
+
+        summary_request = (
+            self.client.chat.completions.create.call_args_list[2].kwargs[
+                "messages"
+            ]
+        )
+        self.assertIn("First reply", summary_request[1]["content"])
+        chat_request = (
+            self.client.chat.completions.create.call_args_list[3].kwargs[
+                "messages"
+            ]
+        )
+        self.assertIn("The user greeted the assistant.", chat_request[0]["content"])
+        self.assertEqual(
+            [message["role"] for message in chat_request],
+            ["system", "user", "assistant", "user"],
+        )
+        self.assertEqual(chat_request[1]["content"], "Second")
+        self.assertEqual(chat_request[3]["content"], "Third")
+        self.assertNotIn("First", str(bot.messages))
+        self.assertEqual(
+            [
+                call.args[0]["request_type"]
+                for call in self.usage_logger.append_turn.call_args_list
+            ],
+            ["chat", "chat", "summarization", "chat"],
+        )
+        self.assertEqual(bot.conversation_usage.total_tokens, 56)
+        final_row = self.usage_logger.append_turn.call_args_list[-1].args[0]
+        self.assertEqual(final_row["session_total_tokens"], "56")
+
+    def test_failed_summary_does_not_discard_old_history(self):
+        self.client.chat.completions.create.side_effect = [
+            make_response("First reply"),
+            make_response("Second reply"),
+            SimpleNamespace(choices=[], usage=None),
+        ]
+        bot = ChatBot(
+            client=self.client,
+            model="gpt-6-luna",
+            pricing=self.pricing,
+            usage_logger=Mock(),
+            max_history_turns=2,
+        )
+        bot.respond("First")
+        bot.respond("Second")
+        history_before_summary = list(bot.messages)
+
+        with self.assertRaisesRegex(RuntimeError, "no choices for summarization"):
+            bot.respond("Third")
+
+        self.assertEqual(bot.messages, history_before_summary)
+        self.assertEqual(bot.summary, "")
 
     def test_history_limit_must_be_positive(self):
         with self.assertRaisesRegex(ChatBotConfigurationError, "positive integer"):
@@ -321,6 +390,10 @@ class UsageCsvLoggerTests(unittest.TestCase):
 
         self.assertEqual([row["turn"] for row in rows], ["1", "2", "1"])
         self.assertEqual(
+            [row["request_type"] for row in rows],
+            ["chat", "chat", "chat"],
+        )
+        self.assertEqual(
             [row["session_id"] for row in rows],
             [first_session_id, first_session_id, second_session_id],
         )
@@ -332,6 +405,37 @@ class UsageCsvLoggerTests(unittest.TestCase):
         )
         self.assertNotIn("First", str(rows))
         self.assertNotIn("First reply", str(rows))
+
+    def test_migrates_legacy_csv_before_logging_new_request_types(self):
+        with TemporaryDirectory() as temp_directory:
+            path = Path(temp_directory) / "usage.csv"
+            legacy_row = {field: "" for field in LEGACY_USAGE_FIELDS}
+            legacy_row.update({"session_id": "old-session", "turn": "1"})
+            with path.open("w", newline="", encoding="utf-8") as csv_file:
+                writer = csv.DictWriter(
+                    csv_file,
+                    fieldnames=LEGACY_USAGE_FIELDS,
+                )
+                writer.writeheader()
+                writer.writerow(legacy_row)
+
+            new_row = {field: "" for field in USAGE_FIELDS}
+            new_row.update(
+                {
+                    "session_id": "new-session",
+                    "turn": "2",
+                    "request_type": "summarization",
+                }
+            )
+            UsageCsvLogger(path).append_turn(new_row)
+
+            with path.open(newline="", encoding="utf-8") as csv_file:
+                rows = list(csv.DictReader(csv_file))
+
+        self.assertEqual(
+            [row["request_type"] for row in rows],
+            ["chat", "summarization"],
+        )
 
 
 if __name__ == "__main__":
