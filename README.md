@@ -1,6 +1,6 @@
 # AI Terminal Chatbot
 
-A small, conversational terminal chatbot built with Python and the OpenAI API. It keeps context during a session and saves token usage and cost estimates to CSV without adding them to assistant replies.
+A small, conversational terminal chatbot built with Python and the OpenAI API. It keeps context during a session and saves token usage and cost estimates to CSV.
 
 ## Features
 
@@ -66,4 +66,3 @@ The tests use a mocked API client, so they do not require a key and do not incur
 ## Token usage and privacy
 
 Token counts come from the API response. Each request includes the system prompt and up to the configured number of recent exchanges, keeping input usage bounded as the session continues. Messages are held in memory for the running process and are not saved to disk by this app. Requests are sent to OpenAI and are subject to its API terms and privacy practices.
-# chatbot
